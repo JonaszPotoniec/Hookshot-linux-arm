@@ -33,6 +33,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -1207,6 +1208,8 @@ MARCH = os.environ.get("RX_MARCH") or host_march()
 if os.environ.get("RX_MARCH"):
     if MARCH != "x86-64-v3":
         print("build: the game is built for %s (RX_MARCH)" % MARCH, flush=True)
+elif MARCH.startswith(("armv", "aarch64")):
+    print("build: this is an ARM64 CPU: the game is built for %s" % MARCH, flush=True)
 elif MARCH != "x86-64-v3":
     print("build: this CPU has no AVX2: the game is built for %s (a little slower)" % MARCH, flush=True)
 CPU = ["-march=" + MARCH, "-ffp-contract=off"]
@@ -1235,12 +1238,23 @@ if _native:
 THIRD_PARTY_CPU = ["-march=x86-64-v3", "-ffp-contract=off"] if not os.environ.get("RX_MARCH") and MARCH in ("native", "x86-64-v3") \
     else list(CPU)
 OPT = "O1"   # (the lifted code's level; code_hot.c's is RX_HOT_OPT)
+ARM64 = MARCH.startswith(("armv", "aarch64")) or (
+    LINUX and platform.machine().lower() in ("aarch64", "arm64") and not MARCH.startswith("x86"))
+if ARM64 and not os.environ.get("RX_MARCH") and MARCH != "native" and os.path.isfile(_CLANG):
+    _native = native_cpu(_CLANG, target() + ["-march=native"] + CPU[1:])
+    if _native:
+        MARCH, CPU[0] = "native", "-march=native"
+        print("build: the game is built for this PC's CPU (%s)" % _native, flush=True)
+        CPU += ["-DHOOKSHOT_NATIVE_CPU=" + _native]
+        THIRD_PARTY_CPU = list(CPU)
+MSVOL = ["-fms-volatile", "-fsigned-char"] if ARM64 else []   # (arm64 host) the runtime was written for x86's ordering: volatile = acquire/release
+CX16 = [] if ARM64 else ["-mcx16"]   # (arm64 host) cmpxchg16b is x86-only; CASP lowers natively there
 
 
 def flags(gen, rt64, opt, polls):
     return target() + CPU + [
         "-I" + rt64, "-I" + gen, "-I" + os.path.join(kit.KIT, "rt"), "-I" + NX2_RT, "-Wno-everything",
-        "-fno-strict-aliasing", "-mcx16", "-" + opt, "-g0", "-mllvm", "-rotation-max-header-size=0",
+        "-fno-strict-aliasing", *CX16, "-" + opt, "-g0", "-mllvm", "-rotation-max-header-size=0",
         "-ffunction-sections", "-mllvm", "-capture-tracking-max-uses-to-explore=5000",
         # (a compiler's peak memory ~10% lower on a lifted chunk and on a hot piece, clang 23; the lifted code runs as fast)
         "-Xclang", "-disable-lifetime-markers"] + \
@@ -1960,8 +1974,8 @@ def main():
     # as the three gpu headers the blob named before, so an edit to one of those kept their old objects.) What a file reads
     # from elsewhere (FFmpeg, dav1d, the system's) is in extras, as before
     host_fl = target() + CPU + (["-I" + POSIX, "-D_GNU_SOURCE"] if LINUX else []) + \
-        ["-I" + HOST, "-I" + rt64, "-I" + gen, "-I" + os.path.join(NATIVE, "include"), "-Wno-everything", "-O2", "-g0", "-mcx16",
-         "-DA64_POLLING"] + WRITE_TRACK + \
+        ["-I" + HOST, "-I" + rt64, "-I" + gen, "-I" + os.path.join(NATIVE, "include"), "-Wno-everything", "-O2", "-g0",
+         *CX16, *MSVOL, "-DA64_POLLING"] + WRITE_TRACK + \
         (TRACY_FLAGS + ["-DTRACY_EXPORTS"] if TRACY else [])
     # (each host file's key: the headers its last compile read (its depfile, renderer_deps) under these folders, the native
     # engine's C surface (hl/c, what host/hl_*.c include) among them; every header there when it has none yet)
@@ -1991,7 +2005,7 @@ def main():
     # (host/hl_*.c, docs/native-engine)
     if host_srcs:
         ncxx = toolchain.need(toolchain.find("clang++"))
-        nflags = target() + CPU + ["-std=c++20", "-O2", "-g0", "-DNDEBUG", "-Wall", "-Wextra", "-I" + os.path.join(NATIVE, "include")]
+        nflags = target() + CPU + ["-std=c++20", *MSVOL, "-O2", "-g0", "-DNDEBUG", "-Wall", "-Wextra", "-I" + os.path.join(NATIVE, "include")]
         ndeps = tree_headers(os.path.join(NATIVE, "include"))
         for src in native_sources():
             name = os.path.relpath(src, os.path.join(NATIVE, "src")).replace(os.sep, "_")[:-4]
@@ -2094,7 +2108,7 @@ def main():
             "-include", "algorithm", "-include", "cstdio", "-include", "cstdlib", "-include", "cstring", "-include", "functional",
             "-include", "string", "-include", "vector",
             # (hookshot, RX_VK_DEBUGINFO=1: CodeView line tables and a PDB for the back end, for line-level profiles; same code)
-            "-std=c++20", "-O2", "-gcodeview" if os.environ.get("RX_VK_DEBUGINFO") == "1" else "-g0", "-DNDEBUG", "-Wno-everything", "-DVK_NO_PROTOTYPES", "-DMKWVK_BUILDING",
+            "-std=c++20", *MSVOL, "-O2", "-gcodeview" if os.environ.get("RX_VK_DEBUGINFO") == "1" else "-g0", "-DNDEBUG", "-Wno-everything", "-DVK_NO_PROTOTYPES", "-DMKWVK_BUILDING",
             *(["-DHOOKSHOT_RELEASE"] if os.environ.get("RX_RELEASE") == "1" else []),   # (the shaders precompiled before the game)
             # (Eden's recompiler before suyu's root: suyu has its own shader_recompiler/ headers, and a Shader::Info
             # of the other layout in some objects is what crashed the descriptor walk. MKWVK_INCLUDES changes the
@@ -2213,7 +2227,7 @@ def main():
             vk_jobs.append((cc, os.path.join(HOST, "mingw_msvc_shims.c"), os.path.join(obj_dir, "vk_ngx_mingw_msvc_shims.o"),
                             target() + ["-O2", "-g0", "-Wno-everything"], b""))
         if LINUX:   # (its own copy of the Win32 calls on POSIX)
-            cflags = target() + CPU + ["-fPIC", "-O2", "-g0", "-Wno-everything", "-D_GNU_SOURCE", "-I" + POSIX]
+            cflags = target() + CPU + ["-fPIC", *MSVOL, "-O2", "-g0", "-Wno-everything", "-D_GNU_SOURCE", "-I" + POSIX]
             pdeps = tree_headers(POSIX)
             for f in ("win32_posix.c",):
                 vk_jobs.append((cc, os.path.join(POSIX, f), os.path.join(obj_dir, "vk_posix_" + f[:-2] + ".o"), cflags, pdeps))

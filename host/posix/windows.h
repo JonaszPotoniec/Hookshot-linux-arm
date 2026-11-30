@@ -148,8 +148,13 @@ void SetLastError(DWORD e);
 #define InterlockedCompareExchange64 InterlockedCompareExchange
 #define InterlockedCompareExchangePointer InterlockedCompareExchange
 #define MemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#if defined(__aarch64__)
+#define _ReadWriteBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)   /* (arm64 host: a hardware fence; x86 code assumes its ordering) */
+#define YieldProcessor() __asm__ volatile("yield")   /* (arm64 host) */
+#else
 #define _ReadWriteBarrier() __atomic_signal_fence(__ATOMIC_SEQ_CST)
 #define YieldProcessor() __builtin_ia32_pause()
+#endif
 
 /* ---- locks: SRW locks are POSIX rwlocks (zero-initialised is valid, as on Windows); condition variables a futex
    word, so they wait with either an SRW lock or a critical section ---- */

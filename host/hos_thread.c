@@ -23,7 +23,13 @@
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION   /* (older Windows SDKs lack it: Windows 10 1803 and later take it) */
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
+#elif defined(__aarch64__)
+#define _mm_pause() __asm__ volatile("yield")   /* (arm64 host) */
+#else
+#define _mm_pause() ((void)0)
+#endif
 #ifdef __EMSCRIPTEN__
 #include <sched.h>
 #include <stdatomic.h>
@@ -2292,7 +2298,7 @@ static void vc_acquire(HosThread *t) {
             spun = 1;
             ReleaseSRWLockExclusive(&vc_lock);
             const int64_t until = hos_now_ns() + spin_ns;
-            while (!__atomic_load_n(&t->vc_held, __ATOMIC_RELAXED) && hos_now_ns() < until) __builtin_ia32_pause();
+            while (!__atomic_load_n(&t->vc_held, __ATOMIC_RELAXED) && hos_now_ns() < until) _mm_pause();
             AcquireSRWLockExclusive(&vc_lock);
             if (t->vc_held) break;   /* granted by a release, while spinning */
             if ((c = vc_free_for(t)) >= 0) {
