@@ -12,6 +12,7 @@ first loop header of each function calls the host), and writes the same results 
 Usage:  python -I nx2/test_dll.py [--count 2000] [--states 3] [--seed 7] [--calls]   (after build.py --dll)
 """
 import os
+import platform
 import subprocess
 import sys
 
@@ -129,8 +130,9 @@ def build_host(tmp, P, roots, funcs, meta, img_size, addr64):
     path = os.path.join(tmp, "host.c")
     open(path, "w", newline="\n").write(src)
     exe = os.path.join(tmp, "host.exe")
+    cx16 = ["-mcx16"] if toolchain.windows() or platform.machine().lower() in ("x86_64", "amd64") else []
     cmd = [toolchain.need(toolchain.find("clang"))] + toolchain.native_target() + toolchain.native_link() + \
-          ["-O1", "-g0", "-mcx16", "-Wno-everything", "-I" + rt64, "-I" + gen, "-I" + os.path.join(kit.HERE, "rt"),
+          ["-O1", "-g0", *cx16, "-Wno-everything", "-I" + rt64, "-I" + gen, "-I" + os.path.join(kit.HERE, "rt"),
            path, "-o", exe]
     subprocess.run(cmd, check=True)
     # the host takes the DLL as its fourth argument: wrap it

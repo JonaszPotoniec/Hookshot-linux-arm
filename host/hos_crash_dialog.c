@@ -459,6 +459,8 @@ static const char *built_for(void) {
     return "this PC's CPU (" HOS_CRASH_TEXT(HOOKSHOT_NATIVE_CPU) ")";
 #elif defined(__AVX2__)
     return "x86-64-v3";
+#elif defined(__aarch64__)
+    return "arm64";
 #else
     return "an older CPU level (x86-64 or x86-64-v2: no AVX2)";
 #endif

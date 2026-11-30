@@ -23,6 +23,20 @@
 
 namespace {
 
+inline uint64_t rdtsc_now() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return __builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+#endif
+}
+
 // (the shared adapter over the OS layer's callbacks, plus what only the graphics front end is handed)
 struct HostRuntime final : hl::c::HostRuntime {
     hl_gfx_host gfx{};
@@ -688,7 +702,7 @@ extern "C" int hl_gfx_var_start(const hl_guest_host* host, const hl_gfx_host* gf
     g_var_native = native != 0;
     if (const char* e = std::getenv("HL_GFX_TIME"); e && std::atoi(e) != 0) {
         g_var_time = true;
-        g_var_tsc0 = __builtin_ia32_rdtsc();
+        g_var_tsc0 = rdtsc_now();
         g_var_clock0 = std::chrono::steady_clock::now();
     }
     g_var = new hl::bridge::KeyLoopBridge(*g_runtime);
@@ -774,7 +788,7 @@ extern "C" void hl_gfx_var_run(const hl_gfx_var_call* k, const hl_gfx_var_host* 
             }
         }
         if (way == EntryWay::Masked) continue;
-        const uint64_t t0 = g_var_time ? __builtin_ia32_rdtsc() : 0;
+        const uint64_t t0 = g_var_time ? rdtsc_now() : 0;
         if (way == EntryWay::Native && g_var_check) {
             var_checked(call, plan, call.list + 8ull * i, h);
         } else if (way == EntryWay::Native && g_var_native) {
@@ -784,7 +798,7 @@ extern "C" void hl_gfx_var_run(const hl_gfx_var_call* k, const hl_gfx_var_host* 
             h->translate(h->user, call.list + 8ull * i, 1);
         }
         if (g_var_time) {
-            g_var_ticks[(size_t)way].fetch_add(__builtin_ia32_rdtsc() - t0, std::memory_order_relaxed);
+            g_var_ticks[(size_t)way].fetch_add(rdtsc_now() - t0, std::memory_order_relaxed);
             g_var_timed[(size_t)way].fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -804,7 +818,7 @@ extern "C" int hl_gfx_var_report(char* out, size_t cap) {
                            (unsigned long long)g_var_by[w].load());
     if (g_var_time && n > 0 && (size_t)n < cap) {
         const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - g_var_clock0).count() /
-                          (double)(__builtin_ia32_rdtsc() - g_var_tsc0 + 1);
+                          (double)(rdtsc_now() - g_var_tsc0 + 1);
         n += std::snprintf(out + n, cap - n, "; time a call, ns (count):");
         for (size_t w = 0; w < (size_t)EntryWay::Count && n > 0 && (size_t)n < cap; w++)
             if (w != (size_t)EntryWay::Masked && g_var_timed[w].load())

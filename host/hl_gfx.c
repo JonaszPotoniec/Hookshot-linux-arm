@@ -325,7 +325,15 @@ static int gfx_time_on(void) {
     return time_on;
 }
 static int64_t tsc_now(void) {   /* (the time stamp counter: QueryPerformanceCounter's 100 ns steps are a call's length) */
+#if defined(__x86_64__) || defined(_M_X64)
     return (int64_t)__builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return (int64_t)v;
+#else
+    return hos_now_ns();
+#endif
 }
 static void gate_time_add(int g, int answered, int64_t ticks) {
     GateTime *t = &gate_time[g];

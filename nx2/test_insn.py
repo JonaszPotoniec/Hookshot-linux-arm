@@ -15,6 +15,7 @@ Usage:  python -I nx2/test_insn.py [--modules main,sdk,...] [--per 6] [--states 
   Needs the module images of nso.py in <work>/modules (made on first use).
 """
 import os
+import platform
 import subprocess
 import sys
 
@@ -90,7 +91,8 @@ def main():
     insn_test.unicorn = _Unicorn
     insn_test.mem_regs = mem_regs
     base_target = toolchain.native_target
-    toolchain.native_target = lambda *a, **k: base_target(*a, **k) + ["-mcx16"]
+    if toolchain.windows() or platform.machine().lower() in ("x86_64", "amd64"):
+        toolchain.native_target = lambda *a, **k: base_target(*a, **k) + ["-mcx16"]
     base_sample = insn_test.sample
 
     def sample(image_dir, mods, per, rng):

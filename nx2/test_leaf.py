@@ -32,6 +32,7 @@ Usage:  python -I nx2/test_leaf.py [--count 3000] [--states 4] [--seed 1] [--cal
 import argparse
 import collections
 import os
+import platform
 import random
 import re
 import struct
@@ -290,6 +291,18 @@ static int run(int idx, Ctx *c) {
     __try { T[idx](c); } __except (EXCEPTION_EXECUTE_HANDLER) { return (int)GetExceptionCode(); }
     return 0;
 }
+static inline uint64_t leaf_ticks(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return __builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+    uint64_t v;
+    __asm__ volatile("mrs %%0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return 0;
+#endif
+}
+
 int main(int argc, char **argv) {
     FILE *img = fopen(argv[1], "rb"), *in = fopen(argv[2], "rb"), *out = fopen(argv[3], "wb");
     FILE *tout = argc > 4 ? fopen(argv[4], "wb") : NULL;   /* (LEAF_TIME_REPS: ns of each case's fastest run) */
@@ -329,9 +342,9 @@ int main(int argc, char **argv) {
                 Ctx t = c0;
                 /* (the time stamp counter, not QueryPerformanceCounter: its 100 ns steps were longer than most functions;
                    ticks at the CPU's base clock, the same in every variant) */
-                const uint64_t a0 = __builtin_ia32_rdtsc();
+                const uint64_t a0 = leaf_ticks();
                 int f2 = run(idx, &t);
-                const uint64_t a1 = __builtin_ia32_rdtsc();
+                const uint64_t a1 = leaf_ticks();
                 if (f2) break;
                 const double ns = (double)(a1 - a0);
                 if (ns < best) best = ns;
@@ -381,8 +394,9 @@ def build(tmp, P, roots, funcs, meta, img_size, addr64):
     path = os.path.join(tmp, "harness.c")
     open(path, "w", newline="\n").write("\n".join(src))
     exe = os.path.join(tmp, "harness.exe")
+    cx16 = ["-mcx16"] if toolchain.windows() or platform.machine().lower() in ("x86_64", "amd64") else []
     cmd = [toolchain.need(toolchain.find("clang"))] + toolchain.native_target() + toolchain.native_link() + \
-          ["-O1", "-g0", "-mcx16", "-Wno-everything"] + (["-march=native", "-ffp-contract=off", "-fno-strict-aliasing"] if os.environ.get("LEAF_TIME_REPS") else []) + (["-DA64_POLLING"] if addr64 else []) + ["-I" + rt, "-I" + tmp, path,
+          ["-O1", "-g0", *cx16, "-Wno-everything"] + (["-march=native", "-ffp-contract=off", "-fno-strict-aliasing"] if os.environ.get("LEAF_TIME_REPS") else []) + (["-DA64_POLLING"] if addr64 else []) + ["-I" + rt, "-I" + tmp, path,
            os.path.join(tmp, "a64_suyu.c"), "-o", exe]
     subprocess.run(cmd, check=True)
     return exe

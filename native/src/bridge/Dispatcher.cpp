@@ -7,7 +7,13 @@
 
 #include <chrono>
 #include <cstdio>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#define _mm_pause() __asm__ volatile("yield")
+#else
+#define _mm_pause() ((void)0)
+#endif
 
 #include "DispatchLoop.h"
 
