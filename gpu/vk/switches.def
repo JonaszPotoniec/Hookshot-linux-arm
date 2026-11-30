@@ -733,6 +733,7 @@ GONE(RX_VK_NO_DRY_MARKS, "2026-11-16", "it does nothing: dry passes always mark 
 GONE(RX_VK_NO_DRY_SHORT, "2026-11-16", "it does nothing: submissions under two segments are always recorded directly")
 SW(RX_VK_NO_DRY_XFER_MARKS, kill, bool, "off: the dry pass marks a texture-to-texture copy's destination as the GPU's", "=1 leaves it unmarked, as before (a later segment may upload stale guest memory over it: a black frame).")
 SW(RX_VK_NO_EVICT, kill, bool, "off: textures are evicted to stay within the budget", "Evicts no textures at all, and stops the dead-target sweeps too (an experiment).")
+SW(RX_VK_NO_EXPORT, kill, bool, "Linux: where VK_EXT_external_memory_host and /dev/udmabuf are missing (e.g. Mesa Turnip), guest pools are exported as dma-bufs from the GPU and mapped over the guest window", "Turns off the dma-buf export path.")
 SW(RX_VK_NO_F16, kill, bool, "off: f16 shader math used where the GPU has shaderFloat16", "=1 lowers the game's f16 math to f32 as on a GPU without f16 shaders, and leaves the upscaler networks out.")
 SW(RX_VK_NO_GPU_SETS, kill, bool, "another GPU's shader caches kept aside in cache/gpu_set_<stamp>/, this GPU's taken back", "1 lets another GPU's program and pipeline caches start over, as before (gpu_sets.h).")
 GONE(RX_VK_NO_GRID_PATCH, "2026-11-16", "it does nothing: indirect dispatches always get the grid patch")
