@@ -6,6 +6,8 @@ import platform
 
 
 def host_march():
+    if os.environ.get("RX_TARGET", "").lower() in ("aarch64", "arm64", "aarch64-linux", "aarch64-linux-gnu"):
+        return "armv8-a"
     want = ("avx2", "fma", "bmi2", "movbe")
     try:
         if os.name == "nt":

@@ -79,6 +79,9 @@ PGO = os.environ.get("RX_PGO", "")
 LINUX = not toolchain.windows()   # (hookshot: RX_TARGET=windows on Linux builds the Windows game, with llvm-mingw)
 POSIX = os.path.join(kit.HERE, "..", "host", "posix")
 SYSROOT = os.environ.get("HOOKSHOT_SYSROOT", "")
+CROSS_ARM64 = LINUX and platform.machine().lower() not in ("aarch64", "arm64") and (
+    os.environ.get("RX_TARGET", "").lower() in ("aarch64", "arm64", "aarch64-linux", "aarch64-linux-gnu") or
+    os.environ.get("RX_MARCH", "").startswith(("armv", "aarch64")))
 EXE = "hookshot" if LINUX else "hookshot.exe"
 VK_LIB = "hookshot_vk.so" if LINUX else "hookshot_vk.dll"
 
@@ -127,8 +130,13 @@ def check_vk_symbols(so):
     return False
 
 def target():
-    """toolchain.native_target(), with the sysroot on Linux"""
-    return toolchain.native_target() + (["--sysroot=" + SYSROOT] if LINUX and SYSROOT else [])
+    """toolchain.native_target(), with the cross target and sysroot on Linux"""
+    t = toolchain.native_target()
+    if CROSS_ARM64:
+        t += ["--target=aarch64-linux-gnu"]
+    if LINUX and SYSROOT:
+        t += ["--sysroot=" + SYSROOT]
+    return t
 
 
 def no_throttle(handle=None):
@@ -1139,6 +1147,8 @@ def ffmpeg_linux(missing=None):
                     missing.append("FFmpeg: %s (HOOKSHOT_FFMPEG's selected static prefix)" % path)
         libs += [os.path.join(pre, "lib", "libdav1d.a")] if os.path.exists(os.path.join(pre, "lib", "libdav1d.a")) else []
         return ["-I" + os.path.join(pre, "include")], libs + ["-lm", "-lpthread"]
+    if CROSS_ARM64:
+        return None
     names = ["lib" + l for l in FFMPEG_LIBS]
     try:
         cflags = subprocess.run(["pkg-config", "--cflags"] + names, capture_output=True, text=True, check=True).stdout.split()
@@ -1240,7 +1250,7 @@ THIRD_PARTY_CPU = ["-march=x86-64-v3", "-ffp-contract=off"] if not os.environ.ge
 OPT = "O1"   # (the lifted code's level; code_hot.c's is RX_HOT_OPT)
 ARM64 = MARCH.startswith(("armv", "aarch64")) or (
     LINUX and platform.machine().lower() in ("aarch64", "arm64") and not MARCH.startswith("x86"))
-if ARM64 and not os.environ.get("RX_MARCH") and MARCH != "native" and os.path.isfile(_CLANG):
+if ARM64 and not CROSS_ARM64 and not os.environ.get("RX_MARCH") and MARCH != "native" and os.path.isfile(_CLANG):
     _native = native_cpu(_CLANG, target() + ["-march=native"] + CPU[1:])
     if _native:
         MARCH, CPU[0] = "native", "-march=native"
@@ -2395,7 +2405,8 @@ def main():
         if sdl and os.path.exists(sdl):
             import shutil
             shutil.copyfile(sdl, os.path.join(out, "libSDL2-2.0.so.0"))
-        copy_renhdrum(out, "renhdrum.so")
+        if not CROSS_ARM64:
+            copy_renhdrum(out, "renhdrum.so")
     elif a.standalone and not vk_only:
         exe = os.path.join(out, "hookshot.exe")   # (+ hookshot.map: crash offsets -> f_<guest address>)
         t = time.time()
