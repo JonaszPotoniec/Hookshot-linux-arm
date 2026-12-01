@@ -4,8 +4,11 @@ Status: **boots and draws, not playable yet.** Tested once in the original port,
 Adreno 740, 11 GB RAM, ArmadaOS, Mesa 26.2.6 Turnip), Hookshot v2.1.0, game 2.0, minimum preset at 1280x720: the title
 screen runs at 54-60 fps, the saves of a PC load, and the game world is complete but low in resolution and detail. In
 the world it runs at about 5 fps (GPU time about 190 ms a frame, 141 ms of the replay in the memory sync, RAM full and
-swapping). Ported onto current `main` (targeting an AYN Odin 3 on ArmadaOS with Mesa Turnip); not yet runtime-tested on
-the device after the forward-port.
+swapping). Ported onto current `main` and run on an AYN Odin 3 (Snapdragon 8 Elite, Adreno 830, 16 GB, ArmadaOS
+20261109, Mesa 26.2.6 Turnip, under Steam's gamescope): with the Minimum preset, the handheld profile and
+`RX_VK_LOW_SPEC=1 RX_VK_TEX_MAX_DIM=1024`, Kokiri Forest runs at 28-33 fps (GPU 21-25 ms, replay 10-12 ms a frame)
+even on ArmadaOS's Eco power profile; the Auto settings at 1920x1080 ran out of memory (12-15 fps, textures cut back,
+swapping).
 
 ## Build (on the device, in a Fedora aarch64 container)
 
@@ -37,20 +40,28 @@ holding `hookshot_vk.so`, `image.bin` (`work/sa/image`), `romfs` and `user`, wit
   `VK_EXT_external_memory_host` and many kernels no udmabuf, so the guest pools cannot be imported. Instead each pool
   piece (32 MB) is allocated as exportable device memory (a dma-buf), the guest bytes are copied into it and it is
   mapped over the guest window with `MAP_FIXED`. While a piece is copied its range is read-only and a thread that writes
-  into it waits in a vectored exception handler until the new mapping is in. `RX_VK_NO_EXPORT=1` turns it off.
+  into it waits in a vectored exception handler until the new mapping is in. `RX_VK_NO_EXPORT=1` turns it off (on
+  Turnip the renderer then cannot start: there is no other way to give it the guest memory).
+- A pool remade larger in export mode (16 MB chunks taken into one import) binds the memory of the pools it takes in,
+  in its sparse buffer, and exports only the rest (`import_dma_buf_pieces`, `tests/test_export_merge.py`).
 
-## Known crash (open)
+## Crashes on entering an area (fixed)
 
-Loading a save into the world (tested on v2.1.0: Zora's Fountain) crashes every time, at the same place: a guest read
-through a garbage pointer (`0x0c58dffd000033ff`, looks like raw data, not a pointer) in guest function `f_8051ec30`,
-called from `f_805215b0`. Same with the headless and the Steam launch. Ruled out so far: x86 memory ordering
-(`-fms-volatile` plus fences), `char` signedness, `EFAULT` from file reads during the export copy. Not ruled out: the
-export mode itself, a bug in the lifter's non-x86 fallbacks, an HLE call that returns wrong data on aarch64. The title
-screen is stable at 54-60 fps; no in-world fps above ~9 was measured.
+Loading a save into the world (v2.1.0 on the Thor: Zora's Fountain) and entering Hyrule Field (the Odin 3: three
+sessions of three, plus a hang) crashed with the game's threads reading garbage pointers, index data among them, out
+of guest memory, each time a moment after the renderer remade a pool larger. In export mode the larger pool got new
+memory and a copy of the window, so the old pools, still bound in the submission being recorded and those on the GPU,
+were memory of their own: what the GPU wrote through them never reached the game (OoT's GPU writes culling tables and
+records into its pools while a scene loads, the same writes the VRAM mirrors had to inherit). The larger pool now binds
+the old pools' memory instead. With it the Odin 3 entered Hyrule Field 12 times over three sessions with no crash and
+no hang, and a merge takes 0.1-0.3 ms instead of 30-60 ms of copying.
 
 ## Not checked
 
 - Visual correctness beyond "the world is there" (no side by side with the x86 build).
 - Whether the dma-buf mapping stays coherent under long play (one crash before the write-protect step, none after, over
   a few minutes).
-- Other Adreno or Mali devices (including Adreno 830 on Odin 3), other Mesa versions, Android.
+- Other Adreno or Mali devices, other Mesa versions, Android.
+- Zora's Fountain on the Odin 3 (the Thor's crash), and long play past the merges: only the Hyrule Field route above.
+- Pools given back while live (`imports_give_back`, past 85% of the system heap budget) in export mode: the window keeps
+  their memory, so the game's freed pages under them are not zeroed (it did not run in these sessions: no heap budget).

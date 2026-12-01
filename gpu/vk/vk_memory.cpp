@@ -170,7 +170,19 @@ struct Pool {
     uint64_t resident_bytes = 0;
     std::vector<std::pair<uint64_t, uint64_t>> refill;   // (offset, size: written in guest memory where blocks had memory)
     bool shadow_wanted = false;   // (its write-back was worth one: one given back under VRAM pressure is made again)
+    // (export mode, exported_memory) which memory holds guest [lo, hi), from which offset of it: a pool's memory is the GPU's,
+    // mapped over the window, and a pool made larger binds these of the pools it takes in rather than a copy
+    struct Part {
+        uint64_t lo = 0, hi = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint64_t offset = 0;
+    };
+    std::vector<Part> exported;   // (export mode: its memory over [lo, hi), in order)
+    bool adopted = false;         // (export mode: it took in the memory of the pools it was made from)
+    bool taken_in = false;        // (export mode: retired, its memory the new pool's; its buffer alone still to go)
 };
+using ExportPart = Pool::Part;
+std::vector<ExportPart> export_reuse;   // (pools_mu held: the parts of the pools pool_lookup's next import takes in)
 void diff_gpu_wrote(uint64_t guest, uint64_t size);   // (below: the GPU may have written there)
 uint64_t mem_rec_value = 0, mem_completed = 0;   // (the recording being made, and the GPU's progress)
 
@@ -456,21 +468,58 @@ bool import_dma_buf_pieces(uint64_t lo, uint64_t hi, uint64_t piece, Pool& p) {
                  (unsigned long long)hi, (unsigned long long)req.alignment, (unsigned long long)req.size, (unsigned long long)piece);
         return false;
     }
-    std::vector<VkDeviceMemory> memories;
+    // (export mode, a pool made larger: the memory of the pools it takes in (export_reuse) is bound where their ranges are, and
+    // only the rest is exported. A copy of the window instead left the old pools on memory of their own, still bound in the
+    // submission being recorded and in those on the GPU: what the GPU wrote through them never reached the game. Hyrule Field
+    // on an Odin 3 crashed with the game's threads reading index data as pointers out of a pool remade larger. Parts off the
+    // sparse blocks are copied as before, and the old pools keep their memory)
+    std::vector<ExportPart> reuse;
+    if (dmabuf_export_mode)
+        for (const ExportPart& e : export_reuse)
+            if (e.lo < hi && lo < e.hi) reuse.push_back(e);
+    std::sort(reuse.begin(), reuse.end(), [](const ExportPart& a, const ExportPart& b) { return a.lo < b.lo; });
+    bool on_blocks = true;
+    for (size_t i = 0; i < reuse.size() && on_blocks; i++) {
+        const ExportPart& e = reuse[i];
+        on_blocks = e.memory && lo <= e.lo && e.lo < e.hi && e.hi <= hi && (e.lo - lo) % align == 0 &&
+                    (e.hi - e.lo) % align == 0 && e.offset % align == 0 && (!i || reuse[i - 1].hi <= e.lo);
+    }
+    if (!on_blocks) {
+        static int told;
+        if (told++ < 4)
+            logf("vk: pool %#llx..%#llx: the pools it takes in are not on its sparse blocks of %llu: copied", (unsigned long long)lo,
+                 (unsigned long long)hi, (unsigned long long)align);
+        reuse.clear();
+    }
+    std::vector<VkDeviceMemory> memories;   // (exported here: freed if the import fails)
     std::vector<VkSparseMemoryBind> binds;
+    std::vector<ExportPart> parts;
     using clk = std::chrono::steady_clock;   // (where the import's time goes, logged below: issue 14's 975 ms was the fence wait)
     const clk::time_point t0 = clk::now();
     clk::time_point t1 = t0, t2 = t0;
-    for (uint64_t off = 0; off < req.size; off += piece) {
-        const uint64_t n = std::min(piece, req.size - off);
-        const VkDeviceMemory m = dma_buf_memory(lo + off, n, hi);
-        if (!m) break;
+    bool made = true;
+    for (uint64_t at = lo, r = 0; at < end;) {
+        if (r < reuse.size() && reuse[r].lo == at) {
+            const ExportPart& e = reuse[r++];
+            binds.push_back({e.lo - lo, e.hi - e.lo, e.memory, e.offset, 0});
+            parts.push_back(e);
+            at = e.hi;
+            continue;
+        }
+        const uint64_t n = std::min(piece, (r < reuse.size() ? reuse[r].lo : end) - at);
+        const VkDeviceMemory m = dma_buf_memory(at, n, hi);
+        if (!m) {
+            made = false;
+            break;
+        }
         memories.push_back(m);
-        binds.push_back({off, n, m, 0, 0});
+        binds.push_back({at - lo, n, m, 0, 0});
+        if (at < hi) parts.push_back({at, std::min(at + n, hi), m, 0});
+        at += n;
     }
     VkResult res = VK_ERROR_UNKNOWN;
     t1 = clk::now();
-    if (binds.size() == (req.size + piece - 1) / piece) {
+    if (made) {
         VkSparseBufferMemoryBindInfo bb{buffer, (uint32_t)binds.size(), binds.data()};
         VkBindSparseInfo si{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
         si.bufferBindCount = 1;
@@ -504,20 +553,29 @@ bool import_dma_buf_pieces(uint64_t lo, uint64_t hi, uint64_t piece, Pool& p) {
         auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         static int logged;
         if (logged++ < 16)
-            logf("vk: pool %#llx..%#llx: %zu dma-bufs bound in %.1f ms (udmabuf and imports %.1f, the bind %.1f, its fence %.1f) on %s",
-                 (unsigned long long)lo, (unsigned long long)hi, memories.size(), ms(t0, t3), ms(t0, t1), ms(t1, t2), ms(t2, t3),
-                 dev.sparse_queue ? "a queue of its own" : "the replay's queue");
+            logf("vk: pool %#llx..%#llx: %zu dma-bufs bound (%zu of them the pools' it takes in) in %.1f ms (udmabuf and imports "
+                 "%.1f, the bind %.1f, its fence %.1f) on %s",
+                 (unsigned long long)lo, (unsigned long long)hi, binds.size(), reuse.size(), ms(t0, t3), ms(t0, t1), ms(t1, t2),
+                 ms(t2, t3), dev.sparse_queue ? "a queue of its own" : "the replay's queue");
     }
-    if (res != VK_SUCCESS) {
+    if (res != VK_SUCCESS) {   // (what it exported is freed; the old pools' memory stays theirs)
         destroy_import_buffer(buffer);
         for (VkDeviceMemory m : memories) vkFreeMemory(dev.device, m, nullptr);
         if (dmabuf_failures++ < 8)
             logf("vk: pool %#llx..%#llx: its %zu dma-bufs not bound (VkResult %d)", (unsigned long long)lo, (unsigned long long)hi,
-                 memories.size(), (int)res);
+                 binds.size(), (int)res);
         return false;
     }
-    p.lo = lo, p.hi = hi, p.buffer = buffer, p.memory = memories[0];
-    p.pieces.assign(memories.begin() + 1, memories.end());
+    // (the pool owns every memory its buffer binds: the old pools' too, which pool_lookup takes off them, so that it is freed
+    // once, when this pool's import goes)
+    std::vector<VkDeviceMemory> owned;
+    for (const ExportPart& e : reuse)
+        if (std::find(owned.begin(), owned.end(), e.memory) == owned.end()) owned.push_back(e.memory);
+    owned.insert(owned.end(), memories.begin(), memories.end());
+    p.lo = lo, p.hi = hi, p.buffer = buffer, p.memory = owned[0];
+    p.pieces.assign(owned.begin() + 1, owned.end());
+    if (dmabuf_export_mode) p.exported = std::move(parts);
+    p.adopted = !reuse.empty();
     return true;
 }
 
@@ -603,7 +661,12 @@ bool import_dma_buf(uint64_t lo, uint64_t hi, Pool& p) {
         return false;
     }
     radv_import_headroom(hi - lo);
-    if (hi - lo > piece) {
+    // (export mode: a pool made larger over pools it takes in is a sparse buffer whatever its size, so their memory can be bound
+    // in it: two 16 MB chunks taken in as one 32 MB pool are one piece)
+    bool takes_in = false;
+    if (dmabuf_export_mode)
+        for (const ExportPart& e : export_reuse) takes_in |= e.lo < hi && lo < e.hi;
+    if (hi - lo > piece || takes_in) {
         if (!import_dma_buf_pieces(lo, hi, piece, p)) return false;
     } else {
         VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
@@ -623,6 +686,7 @@ bool import_dma_buf(uint64_t lo, uint64_t hi, Pool& p) {
             return false;
         }
         p.lo = lo, p.hi = hi, p.buffer = buffer, p.memory = memory;
+        if (dmabuf_export_mode) p.exported = {{lo, hi, memory, 0}};
     }
     VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     da.buffer = p.buffer;
@@ -4859,6 +4923,30 @@ void span_game_pools(uint64_t& lo, uint64_t& hi, uint64_t chunk) {
     }
 }
 
+/// (export mode, pools_mu held) The memory of the imported pools a new import over [lo, hi) takes in, for it to bind rather than
+/// copy (import_dma_buf_pieces); none set, as before. A pool only in part inside (the 1 GB limit's fallback) keeps its own, and
+/// that part is copied
+void export_reuse_set(const std::vector<uint64_t>& overlapped, uint64_t lo, uint64_t hi) {
+    export_reuse.clear();
+#ifdef __linux__
+    if (!dmabuf_export_mode) return;
+    for (uint64_t k : overlapped)
+        if (auto o = imported.find(k); o != imported.end() && lo <= o->second.lo && o->second.hi <= hi)
+            export_reuse.insert(export_reuse.end(), o->second.exported.begin(), o->second.exported.end());
+#else
+    (void)overlapped, (void)lo, (void)hi;
+#endif
+}
+/// (export mode, pools_mu held) A pool made that bound the memory of those it takes in owns it now: taken off them, so it is
+/// freed once, with the new pool's import. Their buffers go when they are retired, as before
+void export_take_in(const Pool& p, const std::vector<uint64_t>& overlapped) {
+    if (!p.adopted) return;
+    for (uint64_t k : overlapped)
+        if (auto o = imported.find(k);
+            o != imported.end() && !o->second.exported.empty() && p.lo <= o->second.lo && o->second.hi <= p.hi)
+            o->second.memory = VK_NULL_HANDLE, o->second.pieces.clear(), o->second.exported.clear(), o->second.taken_in = true;
+}
+
 void noaccess_import_note(uint64_t bound_lo, uint64_t bound_hi, uint64_t lo, uint64_t hi);   // (below)
 void clip_noaccess(uint64_t& lo, uint64_t& hi, uint64_t blo, uint64_t bhi);                  // (below)
 Pool* pool_lookup(uint64_t guest, uint64_t size) {
@@ -4958,7 +5046,9 @@ Pool* pool_lookup(uint64_t guest, uint64_t size) {
                 if (lo == first_lo && hi == first_hi) break;
             }
             const auto t0 = std::chrono::steady_clock::now();
+            export_reuse_set(overlapped, lo, hi);
             ok = import_pool(lo, hi, p);
+            export_reuse_set({}, 0, 0);
             if (!ok && import_cooling) {   // (held: no driver call, no time spent; the first and every 65536th logged)
                 const int64_t held = ++st_imports_held;
                 if (held == 1 || held % 65536 == 0)
@@ -4999,6 +5089,7 @@ Pool* pool_lookup(uint64_t guest, uint64_t size) {
             }
         }
         if (!ok) return nullptr;   // (each attempt counted and logged above)
+        export_take_in(p, overlapped);
         for (uint64_t k : overlapped) {   // (the pools it took in)
             auto o = imported.find(k);
             if (o != imported.end())   // (their mirrors' contents come with them; and how often the range was trimmed: mirror_trim.h)
@@ -5747,7 +5838,7 @@ void retired_compact() {   // (pools_mu held)
         if (!retired_idle(p)) { keep.push_back(std::move(nh)); continue; }
         st_retired_vec_bytes += vec_let_go(p.shadow_known) + vec_let_go(p.has) + vec_let_go(p.wanted) +
                                 vec_let_go(p.block_dead_since) + vec_let_go(p.released) + vec_let_go(p.release_gen) +
-                                vec_let_go(p.last_bound) + vec_let_go(p.refill) + vec_let_go(p.pieces);
+                                vec_let_go(p.last_bound) + vec_let_go(p.refill) + vec_let_go(p.pieces) + vec_let_go(p.exported);
         retired_done.push_back(std::move(nh));
     }
     retired_pools.swap(keep);
@@ -6945,7 +7036,7 @@ void retired_imports_give_back() {   // (pools_mu held)
     const auto walk_t0 = std::chrono::steady_clock::now();
     for (auto& nh : retired_pools) {   // (in the order they were retired: the oldest first)
         Pool& p = nh.mapped();
-        if (!p.memory) continue;
+        if (!p.memory && !p.taken_in) continue;   // (taken in: export mode's buffer alone, its memory the new pool's)
         const uint64_t idle = (uint64_t)std::max<int64_t>(0, now - p.retired_ms);
         // (hookshot) a pool whose mirror was refused (over 1 GB, or no room in VRAM when it was asked for) has no mirror either:
         // its import goes as a MIRROR_NONE pool's does, as imports_give_back already lets it. Left out here, every such retired
@@ -6957,7 +7048,7 @@ void retired_imports_give_back() {   // (pools_mu held)
             dead_imports.push_back({p.buffer, p.memory, std::max(mem_rec_value, p.last_value), p.lo, p.hi - p.lo, std::move(p.pieces)});
             dead_import_bytes += p.hi - p.lo;
             p.pieces.clear();
-            p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE, p.address = 0;
+            p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE, p.address = 0, p.taken_in = false;
             pools_gen++;
             want -= std::min(want, p.hi - p.lo);   // (the short wait ends once the low watermark's worth is queued)
             continue;

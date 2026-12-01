@@ -94,8 +94,12 @@ static bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     p.lo = lo, p.hi = hi;
     return true;
 }
+// (export mode's hand-over of the memory of the pools an import takes in: none here, as on every other platform)
+static void export_reuse_set(const std::vector<uint64_t>&, uint64_t, uint64_t) {}
+static void export_take_in(const Pool&, const std::vector<uint64_t>&) {}
 // (pool_lookup with its range planned: one range, the retry pass's plan the same, so the second pass stops)
 static bool attempt(uint64_t at, uint64_t size) {
+    const std::vector<uint64_t> overlapped;
     const GuestPool range{at, at + size};
     uint64_t lo = at & ~0xffffull, hi = (at + size + 0xffff) & ~0xffffull;
     auto plan = [&](bool) { return false; };
